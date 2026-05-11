@@ -41,9 +41,9 @@ def upgrade() -> None:
     # so that it's always a valid hash bound to the deployment's bcrypt config.
     # Production deployments should rotate this hash via a follow-up migration
     # or admin endpoint.
-    from passlib.hash import bcrypt  # noqa: PLC0415 — lazy import keeps schema-only envs unaffected
+    import bcrypt as _bcrypt  # noqa: PLC0415 — lazy import keeps schema-only envs unaffected
 
-    demo_hash = bcrypt.hash(_DEMO_PASSWORD)
+    demo_hash = _bcrypt.hashpw(_DEMO_PASSWORD.encode(), _bcrypt.gensalt()).decode()
 
     op.execute(
         sa.text(

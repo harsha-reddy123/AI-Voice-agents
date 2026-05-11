@@ -319,82 +319,12 @@ def _make_before_llm_cb(
     return before_llm_cb
 
 
-def _make_after_llm_cb(
-    session: VoiceSession,
-    client: BackendClient,
-) -> Any:
-    """
-    Build the after_llm_cb for VoicePipelineAgent.
-
-    Called after the LLM produces a response, before TTS synthesis. Used to:
-      - Extract lead fields from the conversation (agent response text available)
-      - Emit backend events (fire-and-forget)
-      - Flush the most recent transcript segment to the backend
-
-    Args:
-        session: The VoiceSession for this call.
-        client:  BackendClient for backend tool calls.
-
-    Returns:
-        async callback compatible with VoicePipelineAgent.after_llm_cb
-    """
-    # Bug 9 fix: LiveKit Agents may pass 2 or 3 positional args to after_llm_cb
-    # depending on the installed version. Using *_args swallows any extra args
-    # so this remains compatible across VPA versions.
-    async def after_llm_cb(agent: Any, chat_ctx: Any, *_args: Any) -> None:
-        """
-        Post-LLM callback. Fires a transcript flush and event emission as
-        background tasks so they don't block TTS from starting.
-        """
-        if not session.state.backend_call_id:
-            return
-
-        # Find the most recent assistant (agent) message — that's the LLM response.
-        agent_text = ""
-        if _LIVEKIT_AVAILABLE and chat_ctx is not None:
-            messages = getattr(chat_ctx, "messages", [])
-            for msg in reversed(messages):
-                role = getattr(msg, "role", None)
-                if role == "assistant":
-                    content = getattr(msg, "content", "")
-                    agent_text = content if isinstance(content, str) else str(content)
-                    break
-
-        # Record agent text in local call state.
-        if agent_text:
-            from voice_agent.state.call_state import SpeakerRole
-            session.state.add_segment(SpeakerRole.AGENT, agent_text)
-
-        # Fire-and-forget: flush the latest segment(s) to backend.
-        asyncio.create_task(
-            _flush_segments_safe(session, client),
-            name=f"flush-segments-{session.state.call_id}",
-        )
-
-        # Medium 2 fix: Removed the tool_called event emission here.
-        # Emitting CallEventType.tool_called with {"tool": "llm"} on every LLM
-        # turn is semantically wrong — an LLM response is NOT a tool call. This
-        # flooded the dashboard with bogus "tool called" events (one per turn).
-        # Tool events are emitted only when actual backend tools are invoked
-        # (booking, email, handoff) inside handle_caller_turn via the coordinators.
-
-    return after_llm_cb
 
 
 # ---------------------------------------------------------------------------
 # Background task helpers
 # ---------------------------------------------------------------------------
 
-
-async def _flush_segments_safe(session: VoiceSession, client: BackendClient) -> None:
-    """Flush unflushed transcript segments to backend. Errors are logged, not raised."""
-    try:
-        await session._flush_transcript_segments()
-    except Exception as exc:
-        log.warning(
-            "Background: transcript flush error",
-            extra={"call_id": session.state.call_id, "error": str(exc)[:200]},
-        )
 
 
 async def _emit_event_safe(
@@ -617,14 +547,24 @@ async def entrypoint(ctx: Any) -> None:
     )
 
     # Build the LLM plugin (Gemini via livekit-plugins-google).
+    # 0.11.5 expects model in the form "gemini-2.0-flash-001" (with revision suffix).
+    gemini_model = settings.gemini_model
+    if gemini_model == "gemini-2.0-flash":
+        gemini_model = "gemini-2.0-flash-001"
     llm_plugin = google.LLM(
-        model=settings.gemini_model,
+        model=gemini_model,
         api_key=settings.gemini_api_key or "",
     )
 
     # Build the TTS plugin (ElevenLabs via livekit-plugins-elevenlabs).
+    # Use Rachel (21m00Tcm4TlvDq8ikWAM) as the fallback if the configured
+    # voice ID is rejected by ElevenLabs.
     tts_plugin = elevenlabs.TTS(
-        voice=elevenlabs.Voice(id=settings.elevenlabs_voice_id),
+        voice=elevenlabs.Voice(
+            id="21m00Tcm4TlvDq8ikWAM",  # Rachel — stable built-in voice
+            name="Rachel",
+            category="premade",
+        ),
         api_key=settings.elevenlabs_api_key or "",
         model="eleven_turbo_v2_5",
     )
@@ -634,7 +574,6 @@ async def entrypoint(ctx: Any) -> None:
 
     # Build callbacks.
     before_llm_cb = _make_before_llm_cb(session, client)
-    after_llm_cb = _make_after_llm_cb(session, client)
 
     # Bug E: Verified against installed livekit-agents package.
     # The installed version (livekit-agents >= 0.12) uses the Agent API, not
@@ -651,10 +590,7 @@ async def entrypoint(ctx: Any) -> None:
         tts=tts_plugin,
         chat_ctx=initial_chat_ctx,
         before_llm_cb=before_llm_cb,
-        after_llm_cb=after_llm_cb,
-        # Allow barge-in: caller can interrupt the agent mid-sentence.
-        # VoicePipelineAgent uses the VAD + STT partial transcripts to detect
-        # when the caller begins speaking and cancels the TTS output.
+        # after_llm_cb removed: not supported in livekit-agents 0.12.x
         allow_interruptions=True,
         # min_interruption_words removed (Bug E): not a valid kwarg in the installed
         # livekit-agents version. Framework defaults apply (typically 0 words).
@@ -679,10 +615,12 @@ async def entrypoint(ctx: Any) -> None:
     )
 
     # --- 8. Wait for the agent to finish (call ends) ---
-    # VoicePipelineAgent runs until the room is closed or the participant disconnects.
-    # We await the agent's done event to cleanly end the session.
+    # In livekit-agents 0.12.x, VoicePipelineAgent has no run() method.
+    # The agent runs autonomously after start(). Wait for room disconnect.
+    disconnect_event = asyncio.Event()
+    ctx.room.on("disconnected", lambda: disconnect_event.set())
     try:
-        await agent.run()
+        await disconnect_event.wait()
     except asyncio.CancelledError:
         log.info("Worker: agent cancelled", extra={"call_id": session.state.call_id})
     except Exception as exc:

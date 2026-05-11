@@ -35,7 +35,7 @@ def _print_banner(settings: Settings) -> None:
         f" Providers: {providers_line}\n"
         f" LiveKit:   {livekit_line}\n"
         f" Backend:   {settings.backend_api_url}\n"
-        " Architecture: Twilio → LiveKit bridge (ADR-0004)\n"
+        " Architecture: Twilio -> LiveKit bridge (ADR-0004)\n"
         "\n"
         " To run with mocked providers (no API keys needed):\n"
         "   STT_PROVIDER=mock LLM_PROVIDER=mock TTS_PROVIDER=mock python -m voice_agent\n"
@@ -108,6 +108,8 @@ def main() -> None:
     try:
         from livekit.agents import cli
         log.info("Worker: connecting to LiveKit...", livekit_url=settings.livekit_url)
+        if len(sys.argv) == 1:
+            sys.argv.append("start")
         cli.run_app(worker_options)
     except ImportError:
         log.error(
